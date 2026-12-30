@@ -300,6 +300,26 @@
 		font-family: system-ui;
 		font-weight: bold;
 	}
+
+	#annotation-layer {
+	  position: absolute;
+	  inset: 0;
+	  z-index: 6; /* Above the canvas & tap zones so links are always clickable */
+	  pointer-events: none;
+	}
+
+	#annotation-layer section {
+	  pointer-events: auto;
+	}
+
+	#annotation-layer a {
+	  display: block;
+	  width: 100%;
+	  height: 100%;
+	  cursor: pointer;
+	}
+
+
   </style>
 </head>
 <body>
@@ -337,16 +357,30 @@
         <button id="close-reader" class="btn-close">✕ Back to Shelf</button>
       </div>
     </div>
+	<iframe
+	  id="native-pdf-frame"
+	  title="Interactive PDF Reader"
+	  style="flex: 1; width: 100%; height: 100%; border: none; display: none;"
+	></iframe>
     <div id="reader-viewport" class="reader-viewport">
-      <div class="page-stage" id="page-stage">
-        <div id="tap-left" class="tap-zone left" title="Previous Page"><span>‹</span></div>
-        <canvas id="reader-canvas"></canvas>
-        <div id="tap-right" class="tap-zone right" title="Next Page"><span>›</span></div>
-      </div>
+		<div class="page-stage" id="page-stage">
+		  <div id="tap-left" class="tap-zone left" title="Previous Page"><span>‹</span></div>
+		  <canvas id="reader-canvas"></canvas>
+		  <div id="annotation-layer" class="annotationLayer"></div>
+		  <div id="tap-right" class="tap-zone right" title="Next Page"><span>›</span></div>
+		</div>
     </div>
   </div>
 
   <script>
+
+	// esp. since we are now using Mozilla's PDFJS - works always
+	function canUseNativePdfViewer() {
+	  return true;
+	}
+	const nativeFrame = document.getElementById("native-pdf-frame");
+	const pdfjsControls = document.querySelector(".reader-controls");
+
       // Handle Layout configuration..
 	document.addEventListener("DOMContentLoaded", () => {
 	  const params = new URLSearchParams(window.location.search);
@@ -571,34 +605,125 @@
     let currentScale = 1.3;
     let isRendering = false;
 
-    async function renderReaderPage(num, resetScroll = true) {
-      if (!currentPdf || isRendering) return;
-      isRendering = true;
+	const annotationLayerDiv = document.getElementById("annotation-layer");
 
-      const page = await currentPdf.getPage(num);
-      const viewport = page.getViewport({ scale: currentScale });
+	async function renderReaderPage(num, resetScroll = true) {
+	  if (!currentPdf || isRendering) return;
+	  isRendering = true;
 
-      readerCanvas.width = viewport.width;
-      readerCanvas.height = viewport.height;
+	  const page = await currentPdf.getPage(num);
+	  const viewport = page.getViewport({ scale: currentScale });
 
-      await page.render({ canvasContext: readerCtx, viewport }).promise;
+	  readerCanvas.width = viewport.width;
+	  readerCanvas.height = viewport.height;
 
-      pageIndicator.textContent = `Page ${num} / ${currentPdf.numPages}`;
+	  // Render the visual page
+	  await page.render({ canvasContext: readerCtx, viewport }).promise;
 
-      const isFirst = num <= 1;
-      const isLast = num >= currentPdf.numPages;
+	  // Clear and render the interactive link layer
+	  annotationLayerDiv.innerHTML = "";
+	  annotationLayerDiv.style.width = `${viewport.width}px`;
+	  annotationLayerDiv.style.height = `${viewport.height}px`;
 
-      prevBtn.disabled = isFirst;
-      nextBtn.disabled = isLast;
-      tapLeft.classList.toggle("disabled", isFirst);
-      tapRight.classList.toggle("disabled", isLast);
+	  const annotations = await page.getAnnotations({ intent: "display" });
 
-      if (resetScroll) {
-        readerViewport.scrollTop = 0;
-      }
+	  // Build a simple linkService so internal page jumps work
+	  const linkService = {
+		goToDestination: async (dest) => {
+		  const explicitDest = typeof dest === "string"
+			? await currentPdf.getDestination(dest)
+			: dest;
+		  if (explicitDest && explicitDest[0]) {
+			const pageIndex = await currentPdf.getPageIndex(explicitDest[0]);
+			currentPage = pageIndex + 1;
+			renderReaderPage(currentPage, true);
+		  }
+		},
+		getDestinationHash: () => "#",
+		getAnchorUrl: () => "#",
+		addLinkAttributes: (link, url) => {
+		  link.href = url;
+		  link.target = "_blank";
+		  link.rel = "noopener noreferrer";
+		}
+	  };
 
-      isRendering = false;
+// Clear and render interactive links directly from PDF annotations
+  annotationLayerDiv.innerHTML = "";
+  annotationLayerDiv.style.width = `${viewport.width}px`;
+  annotationLayerDiv.style.height = `${viewport.height}px`;
+
+  //const annotations = await page.getAnnotations({ intent: "display" });
+
+  annotations.forEach((ann) => {
+    // Only handle clickable link annotations
+    if (ann.subtype !== "Link" || !ann.rect) return;
+
+    // Convert PDF coordinates to current viewport pixel coordinates
+    const rect = viewport.convertToViewportRectangle(ann.rect);
+    const left = Math.min(rect[0], rect[2]);
+    const top = Math.min(rect[1], rect[3]);
+    const width = Math.abs(rect[2] - rect[0]);
+    const height = Math.abs(rect[3] - rect[1]);
+
+    const section = document.createElement("section");
+    section.style.position = "absolute";
+    section.style.left = `${left}px`;
+    section.style.top = `${top}px`;
+    section.style.width = `${width}px`;
+    section.style.height = `${height}px`;
+
+    const link = document.createElement("a");
+    link.style.display = "block";
+    link.style.width = "100%";
+    link.style.height = "100%";
+
+    if (ann.url) {
+      // External hyperlink (e.g., https://...)
+      link.href = ann.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.title = ann.url;
+    } else if (ann.dest) {
+      // Internal PDF jump (e.g., Table of Contents or footnote link)
+      link.href = "#";
+      link.addEventListener("click", async (e) => {
+        e.preventDefault();
+        const explicitDest =
+          typeof ann.dest === "string"
+            ? await currentPdf.getDestination(ann.dest)
+            : ann.dest;
+        if (explicitDest && explicitDest[0]) {
+          const pageIndex = await currentPdf.getPageIndex(explicitDest[0]);
+          currentPage = pageIndex + 1;
+          renderReaderPage(currentPage, true);
+        }
+      });
+    } else {
+      return;
     }
+
+    section.appendChild(link);
+    annotationLayerDiv.appendChild(section);
+  });
+
+	  pageIndicator.textContent = `Page ${num} / ${currentPdf.numPages}`;
+
+	  const isFirst = num <= 1;
+	  const isLast = num >= currentPdf.numPages;
+
+	  prevBtn.disabled = isFirst;
+	  nextBtn.disabled = isLast;
+	  tapLeft.classList.toggle("disabled", isFirst);
+	  tapRight.classList.toggle("disabled", isLast);
+
+	  if (resetScroll) {
+		readerViewport.scrollTop = 0;
+	  }
+
+	  isRendering = false;
+	}
+
 
     function goPrevPage() {
       if (currentPdf && currentPage > 1 && !isRendering) {
@@ -614,27 +739,31 @@
       }
     }
 
-    function closeBook() {
-      modal.classList.remove("active");
-      currentPdf = null;
-      readerCtx.clearRect(0, 0, readerCanvas.width, readerCanvas.height);
-    }
+	function closeBook() {
+	  modal.classList.remove("active");
+	  currentPdf = null;
+	  nativeFrame.src = "about:blank";
+	  nativeFrame.style.display = "none";
+	  readerCtx.clearRect(0, 0, readerCanvas.width, readerCanvas.height);
+	}
 
-    async function openBook(book) {
-      readerTitle.textContent = book.title;
-      pageIndicator.textContent = "Loading book...";
-      modal.classList.add("active");
+	function openBook(book) {
+	  readerTitle.textContent = book.title;
+	  modal.classList.add("active");
 
-      try {
-        currentPdf = await pdfjsLib.getDocument(book.url).promise;
-        currentPage = 1;
-        currentScale = window.innerWidth < 600 ? 0.9 : 1.35;
-        await renderReaderPage(currentPage, true);
-      } catch (err) {
-        pageIndicator.textContent = "Error loading PDF.";
-        console.error(err);
-      }
-    }
+	  // Hide the old PDF.js canvas viewport and toolbar buttons (keep Close button visible)
+	  readerViewport.style.display = "none";
+	  prevBtn.style.display = "none";
+	  nextBtn.style.display = "none";
+	  pageIndicator.style.display = "none";
+	  zoomInBtn.style.display = "none";
+	  zoomOutBtn.style.display = "none";
+
+	  // Show Mozilla's full PDF.js viewer inside the iframe
+	  const bookAbsoluteUrl = new URL(book.url, window.location.href).href;
+	  nativeFrame.style.display = "block";
+	  nativeFrame.src = `pdfjs/web/viewer.html?file=${encodeURIComponent(bookAbsoluteUrl)}`;
+	}
 
     // Toolbar buttons
     prevBtn.addEventListener("click", goPrevPage);
